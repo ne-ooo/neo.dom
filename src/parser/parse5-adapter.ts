@@ -1,52 +1,75 @@
 /**
- * Converts parse5's HTML5 tree into neo.dom nodes.
+ * Direct parse5 TreeAdapter that builds neo.dom nodes in a single pass.
  */
 
 import {
-  defaultTreeAdapter,
+  html as parse5Html,
   Parser,
   Tokenizer,
-  type DefaultTreeAdapterTypes,
+  type Token,
   type TokenHandler,
   type TokenizerOptions,
   type TreeAdapter,
+  type TreeAdapterTypeMap,
 } from 'parse5'
-import { Comment, Document, DocumentFragment, DocumentType, Text } from '../dom/document.js'
+import {
+  Comment,
+  createEmptyDocument,
+  Document,
+  DocumentFragment,
+  DocumentType,
+  Text,
+} from '../dom/document.js'
 import {
   createParsedElement,
   Element,
   HTMLTemplateElement,
   setParsedAttribute,
 } from '../dom/element.js'
+import {
+  type CanonicalElementOps,
+  ElementMetadataField,
+  getCanonicalElementOps,
+  getTemplateContent,
+  setTemplateContentFragment,
+} from '../dom/element-state.js'
 import type { Node } from '../dom/node.js'
+import {
+  type CanonicalNodeOps,
+  getCanonicalNodeOps,
+} from '../dom/node-state.js'
 import type { DOMParserOptions } from '../types.js'
+import { HTML_NAMESPACE, NodeType } from '../utils/constants.js'
 
-type Parse5Document = DefaultTreeAdapterTypes.Document
-type Parse5Child = DefaultTreeAdapterTypes.ChildNode
-type Parse5Element = DefaultTreeAdapterTypes.Element
-type Parse5Template = DefaultTreeAdapterTypes.Template
 type ResolvedDOMParserOptions = Required<DOMParserOptions>
-type Parse5TreeAdapter = TreeAdapter<DefaultTreeAdapterTypes.DefaultTreeAdapterMap>
-interface ConversionState {
-  readonly limits: ResolvedDOMParserOptions
-  nodeCount: number
-}
+type NeoParentNode = Document | DocumentFragment | Element | HTMLTemplateElement
+type NeoChildNode = Element | HTMLTemplateElement | Comment | Text | DocumentType
+type NeoDomTreeAdapterMap = TreeAdapterTypeMap<
+  Node,
+  NeoParentNode,
+  NeoChildNode,
+  Document,
+  DocumentFragment,
+  Element,
+  Comment,
+  Text,
+  HTMLTemplateElement,
+  DocumentType
+>
 
-interface ConversionFrame {
-  readonly children: Parse5Child[]
-  readonly target: Element | DocumentFragment
-  readonly depth: number
-  childIndex: number
-}
+const EMPTY_CHILD_NODES: NeoChildNode[] = []
 
 /** Parse a complete HTML document with browser-compatible tree construction. */
 export function parseHTMLDocument(
   html: string,
   limits: ResolvedDOMParserOptions
 ): Document {
-  const parser = new Parser<DefaultTreeAdapterTypes.DefaultTreeAdapterMap>({
+  const nodeOps = getCanonicalNodeOps()
+  const elementOps = getCanonicalElementOps()
+  const state = { hasTemplates: false }
+  const parser = new Parser<NeoDomTreeAdapterMap>({
     scriptingEnabled: false,
-    treeAdapter: createLimitingTreeAdapter(limits),
+    treeAdapter: createDirectTreeAdapter(limits, nodeOps, elementOps, state),
   })
   parser.tokenizer = new AttributeLimitingTokenizer(
     parser.options,
@@ -54,13 +77,20 @@ export function parseHTMLDocument(
     limits.maxAttributesPerElement
   )
   parser.tokenizer.write(html, true)
-  return convertDocument(parser.document, limits)
+
+  const document = parser.document
+  ensureDocumentStructure(document, nodeOps, elementOps)
+  enforceMaxDepth(document, limits.maxDepth, nodeOps, state.hasTemplates)
+  return document
 }
 
 /** Stop unique attribute work before parse5's linear duplicate-name lookup grows quadratic. */
 class AttributeLimitingTokenizer extends Tokenizer {
   private readonly attributeLimit: number
   private attributeToken: object | null = null
+  private attrCount = 0
+  private firstAttrName = ''
+  private usingSet = false
   private readonly attributeNames = new Set<string>()
 
   constructor(options: TokenizerOptions, handler: TokenHandler, attributeLimit: number) {
@@ -73,31 +103,65 @@ class AttributeLimitingTokenizer extends Tokenizer {
     if (token && 'attrs' in token) {
       if (token !== this.attributeToken) {
         this.attributeToken = token
-        this.attributeNames.clear()
+        this.attrCount = 0
+        if (this.usingSet) {
+          this.attributeNames.clear()
+          this.usingSet = false
+        }
       }
 
       const name = this.currentAttr.name
-      if (this.attributeNames.has(name)) {
-        // parse5 would linearly scan every accepted attribute only to discard
-        // this duplicate. The Set has already established the same result.
-        return
+      if (this.attrCount === 0) {
+        if (this.attributeLimit < 1) {
+          throw new RangeError(
+            `DOMParser maxAttributesPerElement exceeded: <${token.tagName}> has more than ${this.attributeLimit} attributes`
+          )
+        }
+        this.firstAttrName = name
+        this.attrCount = 1
+      } else if (!this.usingSet) {
+        if (name === this.firstAttrName) {
+          return
+        }
+        if (this.attrCount >= this.attributeLimit) {
+          throw new RangeError(
+            `DOMParser maxAttributesPerElement exceeded: <${token.tagName}> has more than ${this.attributeLimit} attributes`
+          )
+        }
+        this.attributeNames.add(this.firstAttrName)
+        this.attributeNames.add(name)
+        this.usingSet = true
+        this.attrCount = 2
+      } else {
+        if (this.attributeNames.has(name)) {
+          // parse5 would linearly scan every accepted attribute only to discard
+          // this duplicate. The Set has already established the same result.
+          return
+        }
+        if (this.attributeNames.size >= this.attributeLimit) {
+          throw new RangeError(
+            `DOMParser maxAttributesPerElement exceeded: <${token.tagName}> has more than ${this.attributeLimit} attributes`
+          )
+        }
+        this.attributeNames.add(name)
       }
-      if (this.attributeNames.size >= this.attributeLimit) {
-        throw new RangeError(
-          `DOMParser maxAttributesPerElement exceeded: <${token.tagName}> has more than ${this.attributeLimit} attributes`
-        )
-      }
-      this.attributeNames.add(name)
     }
 
     super._leaveAttrName()
   }
 }
 
-/** Abort parse5 tree construction as soon as a configured limit is crossed. */
-function createLimitingTreeAdapter(limits: ResolvedDOMParserOptions): Parse5TreeAdapter {
+/** Build neo.dom nodes directly inside parse5 while enforcing configured limits. */
+function createDirectTreeAdapter(
+  limits: ResolvedDOMParserOptions,
+  nodeOps: CanonicalNodeOps,
+  elementOps: CanonicalElementOps,
+  state: { hasTemplates: boolean }
+): TreeAdapter<NeoDomTreeAdapterMap> {
   let nodeCount = 0
   let openDepth = 0
+  let documentMode = parse5Html.DOCUMENT_MODE.NO_QUIRKS
+  let attrListCache: Map<Element, Token.Attribute[]> | null = null
 
   const countNode = (): void => {
     nodeCount++
@@ -109,369 +173,355 @@ function createLimitingTreeAdapter(limits: ResolvedDOMParserOptions): Parse5Tree
   }
 
   return {
-    ...defaultTreeAdapter,
-    createDocumentFragment() {
+    createDocument(): Document {
+      return createEmptyDocument()
+    },
+
+    createDocumentFragment(): DocumentFragment {
       countNode()
-      return defaultTreeAdapter.createDocumentFragment()
+      return new DocumentFragment()
     },
-    createElement(tagName, namespaceURI, attrs) {
+
+    createElement(tagName, namespaceURI, attrs): Element {
       countNode()
-      if (attrs.length > limits.maxAttributesPerElement) {
-        throw new RangeError(
-          `DOMParser maxAttributesPerElement exceeded: <${tagName}> has ${attrs.length} attributes; limit ${limits.maxAttributesPerElement}`
-        )
-      }
-      return defaultTreeAdapter.createElement(tagName, namespaceURI, attrs)
-    },
-    createCommentNode(data) {
-      countNode()
-      return defaultTreeAdapter.createCommentNode(data)
-    },
-    insertBefore(parentNode, newNode, referenceNode) {
-      const referenceIndex = findReferenceIndex(parentNode.childNodes, referenceNode)
-      parentNode.childNodes.splice(referenceIndex, 0, newNode)
-      newNode.parentNode = parentNode
-    },
-    adoptAttributes(recipient, attrs) {
-      const existingNames = new Set(recipient.attrs.map(attribute => attribute.name))
-      let adoptedCount = recipient.attrs.length
-      for (const attribute of attrs) {
-        if (!existingNames.has(attribute.name)) {
-          existingNames.add(attribute.name)
-          adoptedCount++
+      const attrLength = attrs.length
+      if (attrLength > 0) {
+        if (attrLength > limits.maxAttributesPerElement) {
+          throw new RangeError(
+            `DOMParser maxAttributesPerElement exceeded: <${tagName}> has ${attrLength} attributes; limit ${limits.maxAttributesPerElement}`
+          )
         }
       }
-      if (adoptedCount > limits.maxAttributesPerElement) {
-        throw new RangeError(
-          `DOMParser maxAttributesPerElement exceeded: <${recipient.tagName}> has more than ${limits.maxAttributesPerElement} attributes`
-        )
+      const element = createParsedElement(tagName, namespaceURI)
+      for (let index = 0; index < attrLength; index++) {
+        const attr = attrs[index]!
+        const name = attr.prefix ? `${attr.prefix}:${attr.name}` : attr.name
+        setParsedAttribute(element, name, attr.value)
       }
-      defaultTreeAdapter.adoptAttributes(recipient, attrs)
+      return element
     },
-    setDocumentType(document, name, publicId, systemId) {
-      const hasDocumentType = defaultTreeAdapter
-        .getChildNodes(document)
-        .some(node => defaultTreeAdapter.isDocumentTypeNode(node))
-      if (!hasDocumentType) countNode()
-      defaultTreeAdapter.setDocumentType(document, name, publicId, systemId)
+
+    createCommentNode(data): Comment {
+      countNode()
+      return new Comment(data)
     },
-    insertText(parentNode, text) {
-      const lastChild = parentNode.childNodes[parentNode.childNodes.length - 1]
-      if (!lastChild || !defaultTreeAdapter.isTextNode(lastChild)) countNode()
-      defaultTreeAdapter.insertText(parentNode, text)
+
+    createTextNode(value): Text {
+      return new Text(value)
     },
-    insertTextBefore(parentNode, text, referenceNode) {
-      const referenceIndex = findReferenceIndex(parentNode.childNodes, referenceNode)
-      const previousSibling = parentNode.childNodes[referenceIndex - 1]
-      if (previousSibling && defaultTreeAdapter.isTextNode(previousSibling)) {
-        previousSibling.value += text
+
+    appendChild(parentNode, newNode): void {
+      nodeOps.appendParserChild(parentNode, newNode)
+    },
+
+    insertBefore(parentNode, newNode, referenceNode): void {
+      nodeOps.insertParserChildBefore(parentNode, newNode, referenceNode)
+    },
+
+    setTemplateContent(templateElement, contentElement): void {
+      state.hasTemplates = true
+      setTemplateContentFragment(templateElement, contentElement)
+    },
+
+    getTemplateContent(templateElement): DocumentFragment {
+      return getTemplateContent(templateElement) as DocumentFragment
+    },
+
+    setDocumentType(document, name, publicId, systemId): void {
+      const children = nodeOps.getChildNodesArray<NeoChildNode>(document)
+      if (children) {
+        for (let index = 0; index < children.length; index++) {
+          const child = children[index]!
+          if (nodeOps.nodeType(child) === NodeType.DOCUMENT_TYPE_NODE) {
+            nodeOps.replaceParserChild(document, child, new DocumentType(name, publicId, systemId))
+            return
+          }
+        }
+      }
+      countNode()
+      nodeOps.appendParserChild(document, new DocumentType(name, publicId, systemId))
+    },
+
+    setDocumentMode(_document, mode): void {
+      documentMode = mode
+    },
+
+    getDocumentMode(_document) {
+      return documentMode
+    },
+
+    detachNode(node): void {
+      nodeOps.detachParserNode(node)
+    },
+
+    insertText(parentNode, text): void {
+      const lastChild = nodeOps.lastChild<Node>(parentNode)
+      if (lastChild && nodeOps.nodeType(lastChild) === NodeType.TEXT_NODE) {
+        ;(lastChild as Text).data += text
         return
       }
-
       countNode()
-      const textNode = defaultTreeAdapter.createTextNode(text)
-      parentNode.childNodes.splice(referenceIndex, 0, textNode)
-      textNode.parentNode = parentNode
+      nodeOps.appendParserChild(parentNode, new Text(text))
     },
-    onItemPush(item) {
+
+    insertTextBefore(parentNode, text, referenceNode): void {
+      const previousSibling = nodeOps.previousSibling<Node>(referenceNode)
+      if (previousSibling && nodeOps.nodeType(previousSibling) === NodeType.TEXT_NODE) {
+        ;(previousSibling as Text).data += text
+        return
+      }
+      countNode()
+      nodeOps.insertParserChildBefore(parentNode, new Text(text), referenceNode)
+    },
+
+    adoptAttributes(recipient, attrs): void {
+      const attrLength = attrs.length
+      if (attrLength === 0) return
+
+      let adoptedCount = elementOps.getStoredAttributeCount(recipient)
+      const pending: Array<{ name: string; value: string }> = []
+      let seenPending: Set<string> | null = null
+
+      for (let index = 0; index < attrLength; index++) {
+        const attr = attrs[index]!
+        const fullName = attr.prefix ? `${attr.prefix}:${attr.name}` : attr.name
+        if (elementOps.hasStoredAttribute(recipient, fullName)) continue
+        if (seenPending?.has(fullName)) continue
+        adoptedCount++
+        if (adoptedCount > limits.maxAttributesPerElement) {
+          const recipientName = elementOps.getMetadataField(
+            recipient,
+            ElementMetadataField.LOCAL_NAME
+          )
+          throw new RangeError(
+            `DOMParser maxAttributesPerElement exceeded: <${recipientName}> has more than ${limits.maxAttributesPerElement} attributes`
+          )
+        }
+        if (attrLength > 1) {
+          seenPending ??= new Set()
+          seenPending.add(fullName)
+        }
+        pending.push({ name: fullName, value: attr.value })
+      }
+
+      if (pending.length > 0) {
+        attrListCache?.delete(recipient)
+        for (let index = 0; index < pending.length; index++) {
+          const entry = pending[index]!
+          setParsedAttribute(recipient, entry.name, entry.value)
+        }
+      }
+    },
+
+    getFirstChild(node): NeoChildNode | null {
+      return nodeOps.firstChild<NeoChildNode>(node)
+    },
+
+    getChildNodes(node): NeoChildNode[] {
+      return (nodeOps.getChildNodesArray<NeoChildNode>(node) as NeoChildNode[] | null) ?? EMPTY_CHILD_NODES
+    },
+
+    getParentNode(node): NeoParentNode | null {
+      return nodeOps.parentNode<NeoParentNode>(node)
+    },
+
+    getAttrList(element): Token.Attribute[] {
+      let cached = attrListCache?.get(element)
+      if (cached) return cached
+      cached = elementOps.getParsedAttrList(element)
+      if (cached.length > 0) {
+        attrListCache ??= new Map()
+        attrListCache.set(element, cached)
+      }
+      return cached
+    },
+
+    getTagName(element): string {
+      return elementOps.getMetadataField(element, ElementMetadataField.LOCAL_NAME)!
+    },
+
+    getNamespaceURI(element) {
+      return elementOps.getMetadataField(
+        element,
+        ElementMetadataField.NAMESPACE_URI
+      ) as parse5Html.NS
+    },
+
+    getTextNodeContent(textNode): string {
+      return textNode.data
+    },
+
+    getCommentNodeContent(commentNode): string {
+      return commentNode.data
+    },
+
+    getDocumentTypeNodeName(doctypeNode): string {
+      return doctypeNode.name
+    },
+
+    getDocumentTypeNodePublicId(doctypeNode): string {
+      return doctypeNode.publicId
+    },
+
+    getDocumentTypeNodeSystemId(doctypeNode): string {
+      return doctypeNode.systemId
+    },
+
+    isTextNode(node): node is Text {
+      return nodeOps.nodeType(node) === NodeType.TEXT_NODE
+    },
+
+    isCommentNode(node): node is Comment {
+      return nodeOps.nodeType(node) === NodeType.COMMENT_NODE
+    },
+
+    isDocumentTypeNode(node): node is DocumentType {
+      return nodeOps.nodeType(node) === NodeType.DOCUMENT_TYPE_NODE
+    },
+
+    isElementNode(node): node is Element {
+      return nodeOps.nodeType(node) === NodeType.ELEMENT_NODE
+    },
+
+    setNodeSourceCodeLocation(): void {
+      // Source code location tracking is disabled in DOMParser.
+    },
+
+    updateNodeSourceCodeLocation(): void {
+      // Source code location tracking is disabled in DOMParser.
+    },
+
+    getNodeSourceCodeLocation(): null {
+      return null
+    },
+
+    onItemPush(): void {
       openDepth++
       if (openDepth > limits.maxOpenElements) {
         throw new RangeError(
           `DOMParser maxOpenElements exceeded: open element count ${openDepth} is greater than limit ${limits.maxOpenElements}`
         )
       }
-      defaultTreeAdapter.onItemPush?.(item)
     },
-    onItemPop(item, newTop) {
+
+    onItemPop(): void {
       openDepth--
-      defaultTreeAdapter.onItemPop?.(item, newTop)
     },
   }
 }
 
-/** Avoid a complete sibling scan when foster parenting inserts before the tail. */
-function findReferenceIndex<T>(children: T[], reference: T): number {
-  const tailIndex = children.length - 1
-  return children[tailIndex] === reference ? tailIndex : children.indexOf(reference)
-}
-
-function convertDocument(
-  source: Parse5Document,
-  limits: ResolvedDOMParserOptions
-): Document {
-  const document = new Document()
-  const documentElement = document.documentElement as Element
-  const head = document.head as Element
-  const body = document.body as Element
-  const state: ConversionState = { limits, nodeCount: 0 }
-
-  const sourceDocumentElement = source.childNodes.find(isDocumentElement)
-  if (sourceDocumentElement) {
-    validateSourceNode(sourceDocumentElement, 1, state)
-    copyAttributes(sourceDocumentElement, documentElement)
-    populateDocumentElement(sourceDocumentElement, documentElement, head, body, state)
-  }
-
-  let passedDocumentElement = false
-  let pendingComments = new DocumentFragment()
-
-  const flushComments = (): void => {
-    if (!pendingComments.firstChild) return
-    if (passedDocumentElement) {
-      document.appendChild(pendingComments)
-    } else {
-      document.insertBefore(pendingComments, documentElement)
-    }
-    pendingComments = new DocumentFragment()
-  }
-
-  for (let index = 0; index < source.childNodes.length; index++) {
-    const child = takeChild(source.childNodes, index)
-    if (!child) continue
-
-    if (child === sourceDocumentElement) {
-      flushComments()
-      passedDocumentElement = true
-      continue
-    }
-
-    const converted = convertSubtree(child, 1, state)
-    if (!converted) continue
-
-    if (converted instanceof Comment) {
-      pendingComments.appendChild(converted)
-      continue
-    }
-
-    flushComments()
-
-    if (passedDocumentElement) {
-      document.appendChild(converted)
-    } else {
-      document.insertBefore(converted, documentElement)
-    }
-  }
-  source.childNodes.length = 0
-  flushComments()
-
-  return document
-}
-
-function populateDocumentElement(
-  source: Parse5Element,
-  documentElement: Element,
-  head: Element,
-  body: Element,
-  state: ConversionState
+/** Guarantee the documentElement/head/body invariants even on degenerate trees. */
+function ensureDocumentStructure(
+  document: Document,
+  nodeOps: CanonicalNodeOps,
+  elementOps: CanonicalElementOps
 ): void {
-  while (documentElement.firstChild) {
-    documentElement.removeChild(documentElement.firstChild)
+  let documentElement: Element | null = null
+  const docChildren = nodeOps.getChildNodesArray<Node>(document)
+  if (docChildren) {
+    for (let index = 0; index < docChildren.length; index++) {
+      const child = docChildren[index]!
+      if (nodeOps.nodeType(child) === NodeType.ELEMENT_NODE) {
+        documentElement = child as Element
+        break
+      }
+    }
+  }
+  if (!documentElement) {
+    documentElement = createParsedElement('html', HTML_NAMESPACE)
+    nodeOps.appendParserChild(document, documentElement)
   }
 
   let hasHead = false
   let hasBodyOrFrameset = false
-
-  const sourceChildren = source.childNodes
-  for (let index = 0; index < sourceChildren.length; index++) {
-    const child = takeChild(sourceChildren, index)
-    if (!child) continue
-
-    if (isHTMLElement(child, 'head')) {
-      validateSourceNode(child, 2, state)
-      copyAttributes(child, head)
-      appendConvertedChildren(child, head, 2, state)
-      documentElement.appendChild(head)
-      hasHead = true
-      continue
-    }
-
-    if (isHTMLElement(child, 'body')) {
-      validateSourceNode(child, 2, state)
-      copyAttributes(child, body)
-      appendConvertedChildren(child, body, 2, state)
-      documentElement.appendChild(body)
-      hasBodyOrFrameset = true
-      continue
-    }
-
-    if (isHTMLElement(child, 'frameset')) {
-      const frameset = convertSubtree(child, 2, state)
-      if (frameset) documentElement.appendChild(frameset)
-      hasBodyOrFrameset = true
-      continue
-    }
-
-    const converted = convertSubtree(child, 2, state)
-    if (converted) documentElement.appendChild(converted)
-  }
-  sourceChildren.length = 0
-
-  if (!hasHead) documentElement.insertBefore(head, documentElement.firstChild)
-  if (!hasBodyOrFrameset) documentElement.appendChild(body)
-}
-
-/** Convert and release a parse5 subtree with O(depth) auxiliary storage. */
-function convertSubtree(
-  source: Parse5Child,
-  depth: number,
-  state: ConversionState
-): Node | null {
-  const root = convertShallow(source, depth, state)
-  if (!(root instanceof Element) || !('tagName' in source)) return root
-
-  const stack: ConversionFrame[] = [
-    {
-      children: getConvertibleChildren(source),
-      target: getConversionTarget(root),
-      depth,
-      childIndex: 0,
-    },
-  ]
-
-  while (stack.length > 0) {
-    const frame = stack[stack.length - 1]
-    if (!frame) continue
-
-    if (frame.childIndex >= frame.children.length) {
-      frame.children.length = 0
-      stack.pop()
-      continue
-    }
-
-    const child = takeChild(frame.children, frame.childIndex)
-    frame.childIndex++
-    if (!child) continue
-
-    const childDepth = frame.depth + 1
-    const converted = convertShallow(child, childDepth, state)
-    if (!converted) continue
-
-    frame.target.appendChild(converted)
-    if (converted instanceof Element && 'tagName' in child) {
-      const children = getConvertibleChildren(child)
-      if (children.length > 0) {
-        stack.push({
-          children,
-          target: getConversionTarget(converted),
-          depth: childDepth,
-          childIndex: 0,
-        })
+  const children = nodeOps.getChildNodesArray<Node>(documentElement)
+  if (children) {
+    for (let index = 0; index < children.length; index++) {
+      const child = children[index]!
+      if (nodeOps.nodeType(child) !== NodeType.ELEMENT_NODE) continue
+      const namespaceURI = elementOps.getMetadataField(
+        child,
+        ElementMetadataField.NAMESPACE_URI
+      )
+      if (namespaceURI !== HTML_NAMESPACE) continue
+      const localName = elementOps.getMetadataField(
+        child,
+        ElementMetadataField.LOCAL_NAME
+      )
+      if (localName === 'head') hasHead = true
+      else if (localName === 'body' || localName === 'frameset') {
+        hasBodyOrFrameset = true
       }
     }
   }
 
-  return root
-}
-
-function convertShallow(
-  source: Parse5Child,
-  depth: number,
-  state: ConversionState
-): Node | null {
-  validateSourceNode(source, depth, state)
-
-  if (source.nodeName === '#text' && 'value' in source) {
-    return new Text(source.value)
-  }
-  if (source.nodeName === '#comment' && 'data' in source) {
-    return new Comment(source.data)
-  }
-  if (source.nodeName === '#documentType' && 'name' in source) {
-    return new DocumentType(source.name, source.publicId, source.systemId)
-  }
-  if (!('tagName' in source)) return null
-
-  const template = source as Parse5Template
-  if (source.tagName === 'template' && template.content) {
-    countConvertedNode(state)
-  }
-
-  const element = createParsedElement(source.tagName, source.namespaceURI)
-  copyAttributes(source, element)
-  return element
-}
-
-function appendConvertedChildren(
-  source: Parse5Element,
-  target: Element,
-  sourceDepth: number,
-  state: ConversionState
-): void {
-  const children = getConvertibleChildren(source)
-  for (let index = 0; index < children.length; index++) {
-    const child = takeChild(children, index)
-    if (!child) continue
-
-    const converted = convertSubtree(child, sourceDepth + 1, state)
-    if (converted) target.appendChild(converted)
-  }
-  children.length = 0
-}
-
-function validateSourceNode(
-  source: Parse5Child,
-  depth: number,
-  state: ConversionState
-): void {
-  countConvertedNode(state)
-  if (depth > state.limits.maxDepth) {
-    throw new RangeError(
-      `DOMParser maxDepth exceeded: parsed depth ${depth} is greater than limit ${state.limits.maxDepth}`
-    )
-  }
-  if ('attrs' in source && source.attrs.length > state.limits.maxAttributesPerElement) {
-    throw new RangeError(
-      `DOMParser maxAttributesPerElement exceeded: <${source.tagName}> has ${source.attrs.length} attributes; limit ${state.limits.maxAttributesPerElement}`
-    )
-  }
-}
-
-function countConvertedNode(state: ConversionState): void {
-  state.nodeCount++
-  if (state.nodeCount > state.limits.maxNodes) {
-    throw new RangeError(
-      `DOMParser maxNodes exceeded: parsed node count is greater than limit ${state.limits.maxNodes}`
-    )
-  }
-}
-
-/** Remove a processed source reference without shifting a wide sibling array. */
-function takeChild(children: Parse5Child[], index: number): Parse5Child | null {
-  const child = children[index] ?? null
-  children[index] = null as unknown as Parse5Child
-  return child
-}
-
-function getConvertibleChildren(source: Parse5Child): Parse5Child[] {
-  if ('tagName' in source) {
-    const template = source as Parse5Template
-    if (source.tagName === 'template' && template.content) {
-      return template.content.childNodes
+  if (!hasHead) {
+    const head = createParsedElement('head', HTML_NAMESPACE)
+    const firstChild = nodeOps.firstChild<Node>(documentElement)
+    if (firstChild) {
+      nodeOps.insertParserChildBefore(documentElement, head, firstChild)
+    } else {
+      nodeOps.appendParserChild(documentElement, head)
     }
-    return source.childNodes
   }
-  return []
-}
-
-function getConversionTarget(element: Element): Element | DocumentFragment {
-  return element instanceof HTMLTemplateElement ? element.content : element
-}
-
-function copyAttributes(source: Parse5Element, target: Element): void {
-  for (const attribute of source.attrs) {
-    const name = attribute.prefix
-      ? `${attribute.prefix}:${attribute.name}`
-      : attribute.name
-    setParsedAttribute(target, name, attribute.value)
+  if (!hasBodyOrFrameset) {
+    nodeOps.appendParserChild(documentElement, createParsedElement('body', HTML_NAMESPACE))
   }
 }
 
-function isDocumentElement(child: Parse5Child): child is Parse5Element {
-  return isHTMLElement(child, 'html')
-}
+/** Enforce maxDepth on the final parsed tree using O(depth) iterative storage. */
+function enforceMaxDepth(
+  document: Document,
+  maxDepth: number,
+  nodeOps: CanonicalNodeOps,
+  hasTemplates: boolean
+): void {
+  const rootChildren = nodeOps.getChildNodesArray<Node>(document)
+  if (!rootChildren || rootChildren.length === 0) return
 
-function isHTMLElement(child: Parse5Child, tagName: string): child is Parse5Element {
-  return 'namespaceURI' in child &&
-    child.nodeName === tagName &&
-    child.namespaceURI === 'http://www.w3.org/1999/xhtml'
+  const childStack: Array<readonly Node[]> = [rootChildren]
+  const indexStack: number[] = [0]
+  const depthStack: number[] = [1]
+
+  while (childStack.length > 0) {
+    const top = childStack.length - 1
+    const depth = depthStack[top]!
+    if (depth > maxDepth) {
+      throw new RangeError(
+        `DOMParser maxDepth exceeded: parsed depth ${depth} is greater than limit ${maxDepth}`
+      )
+    }
+
+    const children = childStack[top]!
+    const index = indexStack[top]!
+    if (index >= children.length) {
+      childStack.pop()
+      indexStack.pop()
+      depthStack.pop()
+      continue
+    }
+
+    indexStack[top] = index + 1
+    const child = children[index]!
+    const nextDepth = depth + 1
+
+    const grandChildren = nodeOps.getChildNodesArray<Node>(child)
+    if (grandChildren && grandChildren.length > 0) {
+      childStack.push(grandChildren)
+      indexStack.push(0)
+      depthStack.push(nextDepth)
+    }
+
+    if (hasTemplates) {
+      const templateContent = getTemplateContent(child as Element)
+      if (templateContent) {
+        const templateChildren = nodeOps.getChildNodesArray<Node>(templateContent)
+        if (templateChildren && templateChildren.length > 0) {
+          childStack.push(templateChildren)
+          indexStack.push(0)
+          depthStack.push(nextDepth)
+        }
+      }
+    }
+  }
 }

@@ -13,8 +13,12 @@ import type {
 import { assertCanonicalNode, Node, registerConcreteNode } from './node.js'
 import { DocumentFragment, Text } from './document.js'
 import {
+  type CanonicalElementOps,
   type CanonicalElementSerializationState,
+  type CanonicalTemplateOps,
   ElementMetadataField,
+  registerCanonicalElementOps,
+  registerCanonicalTemplateOps,
   registerTemplateContent,
   setCanonicalParsedAttribute,
 } from './element-state.js'
@@ -22,13 +26,18 @@ import {
   getCanonicalParentNode,
   removeCanonicalNode,
   replaceCanonicalNodeWithNodes,
+  setCanonicalTemplateHost,
 } from './node-state.js'
 import { HTML_NAMESPACE, NodeType } from '../utils/constants.js'
 import { serializeChildren } from '../utils/serializer.js'
-import { asciiLowercase, asciiUppercase, validateMarkupName } from '../utils/names.js'
+import {
+  asciiLowercase,
+  asciiUppercase,
+  COMMON_HTML_TAG_UPPER,
+  validateMarkupName,
+} from '../utils/names.js'
 
 const PARSED_MARKUP_NAME = Symbol('parsed-markup-name')
-const NO_ATTRIBUTES: readonly Attr[] = Object.freeze([])
 
 /**
  * Attribute implementation
@@ -74,19 +83,27 @@ class NamedNodeMapImpl implements NamedNodeMap {
   }
 
   setNamedItem(attr: Attr): Attr | null {
-    return this.#storeNamedItem(attr, true)
-  }
-
-  setParsedNamedItem(attr: Attr): Attr | null {
-    return this.#storeNamedItem(attr, false)
-  }
-
-  #storeNamedItem(attr: Attr, validate: boolean): Attr | null {
     const name = this.#normalizeName(attr.name)
+    validateMarkupName(name)
+    const oldAttr = this.#attrs.get(name) ?? null
+    this.#attrs.set(name, new AttrImpl(name, attr.value))
+    this.#indexedAttrs = null
+    return oldAttr
+  }
+
+  setAttributeValue(name: string, value: string): void {
+    this.#storeValue(name, value, true)
+  }
+
+  setParsedValue(name: string, value: string): void {
+    this.#storeValue(name, value, false)
+  }
+
+  #storeValue(rawName: string, value: string, validate: boolean): Attr | null {
+    const name = this.#normalizeName(rawName)
     if (validate) validateMarkupName(name)
     const oldAttr = this.#attrs.get(name) ?? null
-    const storedAttr = new AttrImpl(name, attr.value)
-    this.#attrs.set(name, storedAttr)
+    this.#attrs.set(name, new AttrImpl(name, value))
     this.#indexedAttrs = null
     return oldAttr
   }
@@ -118,7 +135,8 @@ class NamedNodeMapImpl implements NamedNodeMap {
 }
 
 const readStoredAttributes = NamedNodeMapImpl.prototype.readStoredAttributes
-const setParsedNamedItem = NamedNodeMapImpl.prototype.setParsedNamedItem
+const setAttributeValue = NamedNodeMapImpl.prototype.setAttributeValue
+const setParsedValue = NamedNodeMapImpl.prototype.setParsedValue
 Object.freeze(NamedNodeMapImpl.prototype)
 
 function createNamedNodeMapView(attributes: NamedNodeMapImpl): NamedNodeMap {
@@ -131,7 +149,11 @@ function createNamedNodeMapView(attributes: NamedNodeMapImpl): NamedNodeMap {
       if (typeof property === 'string' && /^(0|[1-9]\d*)$/.test(property)) {
         return target.item(Number(property))
       }
-      if (property === 'readStoredAttributes' || property === 'setParsedNamedItem') {
+      if (
+        property === 'readStoredAttributes' ||
+        property === 'setAttributeValue' ||
+        property === 'setParsedValue'
+      ) {
         return undefined
       }
       const value = Reflect.get(target, property, target) as unknown
@@ -164,9 +186,98 @@ function createNamedNodeMapView(attributes: NamedNodeMapImpl): NamedNodeMap {
  * Element class
  */
 export class Element extends Node implements IElement {
+  static readonly #canonicalElementOps: CanonicalElementOps = Object.freeze({
+    getMetadataField: (element: object, field: number): string | undefined => {
+      if (typeof element !== 'object' || element === null || !(#tagName in element)) {
+        return undefined
+      }
+      const target = element as Element
+      if (field === ElementMetadataField.TAG_NAME) return target.#tagName
+      if (field === ElementMetadataField.LOCAL_NAME) return target.#localName
+      return target.#namespaceURI
+    },
+    setParsedAttribute: (element: object, name: string, value: string): void => {
+      if (typeof element !== 'object' || element === null || !(#tagName in element)) {
+        throw new TypeError('Missing canonical attribute storage')
+      }
+      const target = element as Element
+      if (target.#attributes) {
+        setParsedValue.call(target.#attributes, name, value)
+        return
+      }
+      const key = target.#namespaceURI === HTML_NAMESPACE ? asciiLowercase(name) : name
+      const map = target.#attrValues ?? (target.#attrValues = new Map())
+      map.set(key, value)
+    },
+    hasStoredAttribute: (element: object, name: string): boolean => {
+      if (typeof element !== 'object' || element === null || !(#tagName in element)) {
+        return false
+      }
+      const target = element as Element
+      if (target.#attributes) {
+        return target.#attributes.getNamedItem(name) !== null
+      }
+      if (!target.#attrValues) return false
+      const key = target.#namespaceURI === HTML_NAMESPACE ? asciiLowercase(name) : name
+      return target.#attrValues.has(key)
+    },
+    getStoredAttributeCount: (element: object): number => {
+      if (typeof element !== 'object' || element === null || !(#tagName in element)) {
+        return 0
+      }
+      const target = element as Element
+      if (target.#attributes) return target.#attributes.length
+      return target.#attrValues ? target.#attrValues.size : 0
+    },
+    getParsedAttrList: (element: object): Array<{ name: string; value: string }> => {
+      if (typeof element !== 'object' || element === null || !(#tagName in element)) {
+        return []
+      }
+      const target = element as Element
+      const list: Array<{ name: string; value: string }> = []
+      if (target.#attributes) {
+        for (const attr of readStoredAttributes.call(target.#attributes)) {
+          list.push({ name: attr.name, value: attr.value })
+        }
+      } else if (target.#attrValues) {
+        for (const [name, value] of target.#attrValues) {
+          list.push({ name, value })
+        }
+      }
+      return list
+    },
+    populateSerializationState: (
+      element: object,
+      state: CanonicalElementSerializationState
+    ): boolean => {
+      if (typeof element !== 'object' || element === null || !(#tagName in element)) {
+        return false
+      }
+      const target = element as Element
+      state.tagName = target.#tagName
+      state.localName = target.#localName
+      state.namespaceURI = target.#namespaceURI
+      if (target.#attributes) {
+        state.attrMap = null
+        state.attributes = target.#attributes.length > 0
+          ? readStoredAttributes.call(target.#attributes)
+          : null
+      } else {
+        state.attrMap = target.#attrValues
+        state.attributes = null
+      }
+      return true
+    },
+  })
+
+  static {
+    registerCanonicalElementOps(Element.#canonicalElementOps)
+  }
+
   readonly #tagName!: string
   readonly #localName!: string
   readonly #namespaceURI!: string
+  #attrValues: Map<string, string> | null = null
   #attributes: NamedNodeMapImpl | null = null
   #attributesView: NamedNodeMap | null = null
 
@@ -175,26 +286,39 @@ export class Element extends Node implements IElement {
     namespaceURI: string = HTML_NAMESPACE,
     parsedName?: typeof PARSED_MARKUP_NAME
   ) {
-    if (
-      new.target === Element &&
-      parsedName !== PARSED_MARKUP_NAME &&
-      namespaceURI === HTML_NAMESPACE &&
-      tagName.length === 8 &&
-      asciiLowercase(tagName) === 'template'
-    ) {
-      return new HTMLTemplateElement()
+    let normalizedTagName: string
+    let localName: string
+
+    if (namespaceURI === HTML_NAMESPACE) {
+      const commonUpper =
+        typeof tagName === 'string' ? COMMON_HTML_TAG_UPPER[tagName] : undefined
+      if (commonUpper !== undefined) {
+        normalizedTagName = commonUpper
+        localName = tagName
+      } else {
+        if (
+          new.target === Element &&
+          parsedName !== PARSED_MARKUP_NAME &&
+          tagName.length === 8 &&
+          asciiLowercase(tagName) === 'template'
+        ) {
+          return new HTMLTemplateElement()
+        }
+        if (parsedName !== PARSED_MARKUP_NAME) validateMarkupName(tagName)
+        normalizedTagName = asciiUppercase(tagName)
+        localName = asciiLowercase(tagName)
+      }
+    } else {
+      if (parsedName !== PARSED_MARKUP_NAME) validateMarkupName(tagName)
+      normalizedTagName = tagName
+      localName = tagName
     }
-    if (parsedName !== PARSED_MARKUP_NAME) validateMarkupName(tagName)
-    const normalizedTagName = namespaceURI === HTML_NAMESPACE
-      ? asciiUppercase(tagName)
-      : tagName
-    const localName = namespaceURI === HTML_NAMESPACE ? asciiLowercase(tagName) : tagName
 
     super(NodeType.ELEMENT_NODE, normalizedTagName, null)
     this.#tagName = normalizedTagName
     this.#localName = localName
     this.#namespaceURI = namespaceURI
-    registerConcreteNode(this, this.#readCanonicalElementMetadata)
+    registerConcreteNode(this)
   }
 
   get tagName(): string {
@@ -209,44 +333,17 @@ export class Element extends Node implements IElement {
     return this.#namespaceURI
   }
 
-  #readCanonicalElementMetadata(
-    field: number,
-    name?: unknown,
-    value?: unknown
-  ): unknown {
-    if (field === ElementMetadataField.TAG_NAME) return this.#tagName
-    if (field === ElementMetadataField.LOCAL_NAME) return this.#localName
-    if (field === ElementMetadataField.ATTRIBUTES) {
-      return this.#attributes
-        ? Reflect.apply(readStoredAttributes, this.#attributes, [])
-        : null
-    }
-    if (field === ElementMetadataField.PARSED_ATTRIBUTE) {
-      if (typeof name !== 'string' || typeof value !== 'string') {
-        throw new TypeError('Parsed attributes require string names and values')
-      }
-      Reflect.apply(setParsedNamedItem, this.#getOrCreateAttributeStorage(), [
-        new AttrImpl(name, value),
-      ])
-      return null
-    }
-    if (field === ElementMetadataField.SERIALIZATION_STATE) {
-      const state = name as CanonicalElementSerializationState
-      state.tagName = this.#tagName
-      state.localName = this.#localName
-      state.namespaceURI = this.#namespaceURI
-      state.attributes = this.#attributes
-        ? Reflect.apply(readStoredAttributes, this.#attributes, [])
-        : NO_ATTRIBUTES
-      return null
-    }
-    return this.#namespaceURI
-  }
-
   #getOrCreateAttributeStorage(): NamedNodeMapImpl {
     if (!this.#attributes) {
-      this.#attributes = new NamedNodeMapImpl(this.#namespaceURI === HTML_NAMESPACE)
-      Object.freeze(this.#attributes)
+      const storage = new NamedNodeMapImpl(this.#namespaceURI === HTML_NAMESPACE)
+      if (this.#attrValues) {
+        for (const [name, value] of this.#attrValues) {
+          setParsedValue.call(storage, name, value)
+        }
+        this.#attrValues = null
+      }
+      Object.freeze(storage)
+      this.#attributes = storage
     }
     return this.#attributes
   }
@@ -256,7 +353,7 @@ export class Element extends Node implements IElement {
     if (!this.#attributesView) {
       this.#attributesView = createNamedNodeMapView(attributes)
     }
-    return this.#attributesView!
+    return this.#attributesView
   }
 
   get innerHTML(): string {
@@ -270,21 +367,44 @@ export class Element extends Node implements IElement {
   }
 
   getAttribute(name: string): string | null {
-    const attr = this.#attributes?.getNamedItem(name)
-    return attr ? attr.value : null
+    if (this.#attributes) {
+      const attr = this.#attributes.getNamedItem(name)
+      return attr ? attr.value : null
+    }
+    if (!this.#attrValues) return null
+    const key = this.#namespaceURI === HTML_NAMESPACE ? asciiLowercase(name) : name
+    if (!this.#attrValues.has(key)) return null
+    return this.#attrValues.get(key)!
   }
 
   setAttribute(name: string, value: string): void {
-    const attr = new AttrImpl(name, value)
-    this.#getOrCreateAttributeStorage().setNamedItem(attr)
+    if (this.#attributes) {
+      setAttributeValue.call(this.#attributes, name, value)
+      return
+    }
+    const key = this.#namespaceURI === HTML_NAMESPACE ? asciiLowercase(name) : name
+    validateMarkupName(key)
+    const map = this.#attrValues ?? (this.#attrValues = new Map())
+    map.set(key, value)
   }
 
   removeAttribute(name: string): void {
-    this.#attributes?.removeNamedItem(name)
+    if (this.#attributes) {
+      this.#attributes.removeNamedItem(name)
+      return
+    }
+    if (!this.#attrValues) return
+    const key = this.#namespaceURI === HTML_NAMESPACE ? asciiLowercase(name) : name
+    this.#attrValues.delete(key)
   }
 
   hasAttribute(name: string): boolean {
-    return this.#attributes ? this.#attributes.getNamedItem(name) !== null : false
+    if (this.#attributes) {
+      return this.#attributes.getNamedItem(name) !== null
+    }
+    if (!this.#attrValues) return false
+    const key = this.#namespaceURI === HTML_NAMESPACE ? asciiLowercase(name) : name
+    return this.#attrValues.has(key)
   }
 
   remove(): void {
@@ -302,11 +422,26 @@ export class Element extends Node implements IElement {
 
   protected override cloneShallow(): Element {
     const clone = createParsedElement(this.#localName, this.#namespaceURI)
-    if (this.#attributes) {
-      const attributes = Reflect.apply(readStoredAttributes, this.#attributes, [])
-      for (const attribute of attributes) {
-        setParsedAttribute(clone, attribute.name, attribute.value)
+    if (this.#attrValues && this.#attrValues.size > 0) {
+      const copied = new Map<string, string>()
+      for (const [name, value] of this.#attrValues) {
+        if (typeof name !== 'string' || typeof value !== 'string') {
+          throw new TypeError('Parsed attributes require string names and values')
+        }
+        copied.set(name, value)
       }
+      clone.#attrValues = copied
+    } else if (this.#attributes && this.#attributes.length > 0) {
+      const copied = new Map<string, string>()
+      for (const attribute of readStoredAttributes.call(this.#attributes)) {
+        const name = attribute.name
+        const value = attribute.value
+        if (typeof name !== 'string' || typeof value !== 'string') {
+          throw new TypeError('Parsed attributes require string names and values')
+        }
+        copied.set(name, value)
+      }
+      clone.#attrValues = copied
     }
     return clone
   }
@@ -318,7 +453,26 @@ export class Element extends Node implements IElement {
 
 /** HTML template element whose children live in an inert content fragment. */
 export class HTMLTemplateElement extends Element implements IHTMLTemplateElement {
-  readonly #content: DocumentFragment
+  static readonly #canonicalTemplateOps: CanonicalTemplateOps = Object.freeze({
+    getContent: (element: object): DocumentFragment | undefined =>
+      typeof element === 'object' && element !== null && #content in element
+        ? (element as HTMLTemplateElement).#content
+        : undefined,
+    setContent: (element: object, content: Node): void => {
+      if (typeof element !== 'object' || element === null || !(#content in element)) return
+      const target = element as HTMLTemplateElement
+      if (target.#content === content) return
+      setCanonicalTemplateHost(target.#content, null)
+      target.#content = content as DocumentFragment
+      setCanonicalTemplateHost(content, target)
+    },
+  })
+
+  static {
+    registerCanonicalTemplateOps(HTMLTemplateElement.#canonicalTemplateOps)
+  }
+
+  #content: DocumentFragment
 
   constructor() {
     super('template', HTML_NAMESPACE, PARSED_MARKUP_NAME)
@@ -337,7 +491,6 @@ export class HTMLTemplateElement extends Element implements IHTMLTemplateElement
   override set innerHTML(html: string) {
     this.#content.textContent = html
   }
-
 }
 
 /** Internal parser path for HTML names that the tokenizer has already delimited safely. */

@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Performance
+
+- Replaced the two-pass `parse5` default-tree + conversion pipeline with a direct `neo.dom` `TreeAdapter`, eliminating intermediate tree allocations while preserving all resource limits (`maxInputLength`, `maxMarkupStarts`, `maxNodes`, `maxOpenElements`, `maxDepth`, `maxAttributesPerElement`) and HTML5 semantics.
+- Eliminated per-node `WeakMap` registration and `Reflect.apply` metadata dispatch by using private-field brand checks (`#concrete`, `#tagName`, `#content`, `#templateHost`) registered once per module runtime.
+- Deferred `#childNodes` array allocation on leaf nodes and deferred `NamedNodeMap`/`Attr` materialization until `.attributes` is accessed, backed by a lightweight `Map<string, string>` for `getAttribute`/`setAttribute`/`hasAttribute`/`removeAttribute`, cloning, and serialization.
+- Added fast detached single-node append, tail-optimized single-node detach, direct `cloneNode(true)` child linking for provably fresh leaf clones, O(1) `html.length <= limit` short-circuit for `maxMarkupStarts`, common lowercase HTML tag lookup table, and charCode-based `asciiLowercase`, `asciiUppercase`, `validateMarkupName`, `escapeHTML`, and `escapeAttr`.
+- Removed per-node wrapper objects in `serializeNode`/`serializeChildren` and per-leaf frame objects in `TreeWalker.previousNode`, and added a zero-active-iterator fast path in `notifyNodeIteratorsBeforeRemoval`.
+
 ### Changed
 
 - Fixed `DocumentFragment` insertion validation so a fragment containing the

@@ -161,6 +161,8 @@ function immutableProperty(value: string): PropertyDescriptor {
   }
 }
 
+let constructingEmptyDocument = false
+
 /**
  * Document class
  */
@@ -169,12 +171,14 @@ export class Document extends Node implements IDocument {
     super(NodeType.DOCUMENT_NODE, '#document', null)
     registerConcreteNode(this)
 
-    const documentElement = new Element('html')
-    const head = new Element('head')
-    const body = new Element('body')
-    this.appendChild(documentElement)
-    documentElement.appendChild(head)
-    documentElement.appendChild(body)
+    if (!constructingEmptyDocument) {
+      const documentElement = new Element('html')
+      const head = new Element('head')
+      const body = new Element('body')
+      this.appendChild(documentElement)
+      documentElement.appendChild(head)
+      documentElement.appendChild(body)
+    }
   }
 
   get head(): IElement | null {
@@ -264,5 +268,15 @@ export class Document extends Node implements IDocument {
       }
     }
     return null
+  }
+}
+
+/** Internal parser factory for an empty Document populated directly by parse5. */
+export function createEmptyDocument(): Document {
+  constructingEmptyDocument = true
+  try {
+    return new Document()
+  } finally {
+    constructingEmptyDocument = false
   }
 }

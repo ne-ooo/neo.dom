@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { DOMParser } from '../../src/parser/parser.js'
-import { HTMLTemplateElement } from '../../src/dom/element.js'
+import { Document } from '../../src/dom/document.js'
+import { Element, HTMLTemplateElement } from '../../src/dom/element.js'
 import { NodeFilter, NodeType } from '../../src/utils/constants.js'
 import { serializeElement, serializeNode } from '../../src/utils/serializer.js'
 
@@ -144,5 +145,85 @@ describe('HTML5 parser integration', () => {
     expect(serializeNode(doc)).toBe(
       '<html><head></head><frameset cols="50%,50%"><frame src="one"><frame src="two"></frameset></html>'
     )
+  })
+
+  it('handles MathML HTML integration points, adopted root attributes, and template depth limits', () => {
+    const mathDoc = parser.parseFromString(
+      '<math><annotation-xml encoding="text/html"><p>inside</p></annotation-xml></math>',
+      'text/html'
+    )
+    const math = mathDoc.body.firstChild as any
+    const annotation = math.firstChild as any
+    const paragraph = annotation.firstChild as any
+    expect(math.namespaceURI).toBe('http://www.w3.org/1998/Math/MathML')
+    expect(paragraph.namespaceURI).toBe('http://www.w3.org/1999/xhtml')
+    expect(paragraph.localName).toBe('p')
+
+    const adoptedDoc = parser.parseFromString(
+      '<html lang="en"><body id="a"><html lang="fr" data-extra="1"><body id="b" data-body="2"></body></html>',
+      'text/html'
+    )
+    expect(adoptedDoc.documentElement.getAttribute('lang')).toBe('en')
+    expect(adoptedDoc.documentElement.getAttribute('data-extra')).toBe('1')
+    expect(adoptedDoc.body.getAttribute('id')).toBe('a')
+    expect(adoptedDoc.body.getAttribute('data-body')).toBe('2')
+
+    const limitedParser = new DOMParser({ maxDepth: 3 })
+    expect(() =>
+      limitedParser.parseFromString('<body><template><p>deep</p></template></body>', 'text/html')
+    ).toThrow('maxDepth')
+    expect(
+      limitedParser.parseFromString('<body><template></template></body>', 'text/html')
+        .body.firstChild?.nodeName
+    ).toBe('TEMPLATE')
+  })
+
+  it('ignores shadowed prototype getters during parsing and maxDepth enforcement', () => {
+    const localNameDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'localName')!
+    const nsDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'namespaceURI')!
+    const contentDesc = Object.getOwnPropertyDescriptor(HTMLTemplateElement.prototype, 'content')!
+    const docElDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'documentElement')!
+
+    Object.defineProperty(Element.prototype, 'localName', {
+      configurable: true,
+      get: () => 'shadowed',
+    })
+    Object.defineProperty(Element.prototype, 'namespaceURI', {
+      configurable: true,
+      get: () => 'http://evil.example/ns',
+    })
+    Object.defineProperty(HTMLTemplateElement.prototype, 'content', {
+      configurable: true,
+      get: () => null,
+    })
+    Object.defineProperty(Document.prototype, 'documentElement', {
+      configurable: true,
+      get: () => null,
+    })
+
+    try {
+      const doc = parser.parseFromString('<p>safe</p>', 'text/html')
+      expect(serializeNode(doc)).toBe('<html><head></head><body><p>safe</p></body></html>')
+
+      const limited = new DOMParser({ maxDepth: 3 })
+      expect(() =>
+        limited.parseFromString('<body><template><p>deep</p></template></body>', 'text/html')
+      ).toThrow('maxDepth')
+    } finally {
+      Object.defineProperty(Element.prototype, 'localName', localNameDesc)
+      Object.defineProperty(Element.prototype, 'namespaceURI', nsDesc)
+      Object.defineProperty(HTMLTemplateElement.prototype, 'content', contentDesc)
+      Object.defineProperty(Document.prototype, 'documentElement', docElDesc)
+    }
+  })
+
+  it('caches getAttrList for foreign elements with many attributes and children', () => {
+    const attrs = Array.from({ length: 128 }, (_, i) => `data-a${i}="v${i}"`).join(' ')
+    const html = `<svg ${attrs}>${'<g></g>'.repeat(200)}</svg>`
+    const doc = parser.parseFromString(html, 'text/html')
+    const svg = doc.body.firstChild as Element
+    expect(svg.namespaceURI).toBe('http://www.w3.org/2000/svg')
+    expect(svg.childNodes.length).toBe(200)
+    expect(svg.getAttribute('data-a127')).toBe('v127')
   })
 })

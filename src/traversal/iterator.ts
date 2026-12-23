@@ -76,17 +76,33 @@ export class NodeIterator implements INodeIterator {
   nextNode(): INode | null {
     let node = this._referenceNode
     let beforeNode = this._pointerBeforeReference
+    const reader = this.#canonicalReader
+    const root = this.root
+    const whatToShow = this.whatToShow
 
     while (true) {
       if (beforeNode) {
         beforeNode = false
       } else {
-        const next = this.nextInRoot(node)
+        let next = reader ? reader.firstChild<INode>(node) : node.firstChild
+        if (!next) {
+          let current: INode | null = node
+          while (current && current !== root) {
+            const sibling = reader ? reader.nextSibling<INode>(current) : current.nextSibling
+            if (sibling) {
+              next = sibling
+              break
+            }
+            current = reader ? reader.parentNode<INode>(current) : current.parentNode
+          }
+        }
         if (!next) return null
         node = next
       }
 
-      if (this.acceptNode(node)) {
+      const matchesType = whatToShow === NodeFilter.SHOW_ALL ||
+        (whatToShow & (1 << ((reader ? reader.nodeType(node) : node.nodeType) - 1))) !== 0
+      if (matchesType && (!this.filter || this.filter(node) === NodeFilter.FILTER_ACCEPT)) {
         this._referenceNode = node
         this._pointerBeforeReference = false
         return node
@@ -102,49 +118,36 @@ export class NodeIterator implements INodeIterator {
   previousNode(): INode | null {
     let node = this._referenceNode
     let beforeNode = this._pointerBeforeReference
+    const reader = this.#canonicalReader
+    const root = this.root
+    const whatToShow = this.whatToShow
 
     while (true) {
       if (beforeNode) {
-        const previous = this.previousInRoot(node)
+        if (node === root) return null
+        let previous = reader ? reader.previousSibling<INode>(node) : node.previousSibling
+        if (previous) {
+          let lastChild: INode | null
+          while ((lastChild = reader ? reader.lastChild<INode>(previous) : previous.lastChild)) {
+            previous = lastChild
+          }
+        } else {
+          previous = reader ? reader.parentNode<INode>(node) : node.parentNode
+        }
         if (!previous) return null
         node = previous
       } else {
         beforeNode = true
       }
 
-      if (this.acceptNode(node)) {
+      const matchesType = whatToShow === NodeFilter.SHOW_ALL ||
+        (whatToShow & (1 << ((reader ? reader.nodeType(node) : node.nodeType) - 1))) !== 0
+      if (matchesType && (!this.filter || this.filter(node) === NodeFilter.FILTER_ACCEPT)) {
         this._referenceNode = node
         this._pointerBeforeReference = true
         return node
       }
     }
-  }
-
-  private nextInRoot(node: INode): INode | null {
-    const firstChild = this.#firstChild(node)
-    if (firstChild) return firstChild
-
-    let current: INode | null = node
-    while (current && current !== this.root) {
-      const nextSibling = this.#nextSibling(current)
-      if (nextSibling) return nextSibling
-      current = this.#parentNode(current)
-    }
-    return null
-  }
-
-  private previousInRoot(node: INode): INode | null {
-    if (node === this.root) return null
-
-    const previousSibling = this.#previousSibling(node)
-    if (previousSibling) {
-      let previous = previousSibling
-      let lastChild: INode | null
-      while ((lastChild = this.#lastChild(previous))) previous = lastChild
-      return previous
-    }
-
-    return this.#parentNode(node)
   }
 
   private firstFollowingNodeOutside(node: INode): INode | null {
@@ -157,60 +160,10 @@ export class NodeIterator implements INodeIterator {
     return null
   }
 
-  /**
-   * Check if node should be accepted by filter
-   *
-   * @param node - Node to check
-   * @returns true if node should be accepted
-   */
-  private acceptNode(node: INode): boolean {
-    // Check whatToShow filter
-    if (!this.matchesWhatToShow(node)) {
-      return false
-    }
-
-    // Check custom filter
-    if (this.filter) {
-      const result = this.filter(node)
-      return result === NodeFilter.FILTER_ACCEPT
-    }
-
-    return true
-  }
-
-  /**
-   * Check if node matches whatToShow filter
-   *
-   * @param node - Node to check
-   * @returns true if node matches
-   */
-  private matchesWhatToShow(node: INode): boolean {
-    // SHOW_ALL shows everything
-    if (this.whatToShow === NodeFilter.SHOW_ALL) {
-      return true
-    }
-
-    // Check specific node type
-    const nodeTypeMask = 1 << (this.#nodeType(node) - 1)
-    return (this.whatToShow & nodeTypeMask) !== 0
-  }
-
-  #nodeType(node: INode): number {
-    return this.#canonicalReader
-      ? this.#canonicalReader.nodeType(node)
-      : node.nodeType
-  }
-
   #parentNode(node: INode): INode | null {
     return this.#canonicalReader
       ? this.#canonicalReader.parentNode<INode>(node)
       : node.parentNode
-  }
-
-  #firstChild(node: INode): INode | null {
-    return this.#canonicalReader
-      ? this.#canonicalReader.firstChild<INode>(node)
-      : node.firstChild
   }
 
   #lastChild(node: INode): INode | null {

@@ -186,35 +186,43 @@ export class TreeWalker implements ITreeWalker {
 
   /** Find the final accepted node in document order inside a visible subtree. */
   private lastAcceptedInSubtree(start: INode): INode | null {
-    type ReverseFrame = {
-      node: INode
-      result: number | null
-      nextChild: INode | null
+    const startResult = this.filterNode(start)
+    if (startResult === NodeFilter.FILTER_REJECT) return null
+
+    const startLastChild = this.#lastChild(start)
+    if (!startLastChild) {
+      return startResult === NodeFilter.FILTER_ACCEPT ? start : null
     }
-    const stack: ReverseFrame[] = [{ node: start, result: null, nextChild: null }]
 
-    while (stack.length > 0) {
-      const frame = stack[stack.length - 1]
-      if (!frame) continue
+    const nodeStack: INode[] = [start]
+    const resultStack: number[] = [startResult]
+    const nextChildStack: Array<INode | null> = [startLastChild]
 
-      if (frame.result === null) {
-        frame.result = this.filterNode(frame.node)
-        if (frame.result === NodeFilter.FILTER_REJECT) {
-          stack.pop()
+    while (nodeStack.length > 0) {
+      const top = nodeStack.length - 1
+      const child = nextChildStack[top]
+
+      if (child) {
+        nextChildStack[top] = this.#previousSibling(child)
+        const childResult = this.filterNode(child)
+        if (childResult === NodeFilter.FILTER_REJECT) continue
+
+        const grandLastChild = this.#lastChild(child)
+        if (!grandLastChild) {
+          if (childResult === NodeFilter.FILTER_ACCEPT) return child
           continue
         }
-        frame.nextChild = this.#lastChild(frame.node)
-      }
 
-      const child = frame.nextChild
-      if (child) {
-        frame.nextChild = this.#previousSibling(child)
-        stack.push({ node: child, result: null, nextChild: null })
+        nodeStack.push(child)
+        resultStack.push(childResult)
+        nextChildStack.push(grandLastChild)
         continue
       }
 
-      stack.pop()
-      if (frame.result === NodeFilter.FILTER_ACCEPT) return frame.node
+      const node = nodeStack.pop()!
+      const result = resultStack.pop()!
+      nextChildStack.pop()
+      if (result === NodeFilter.FILTER_ACCEPT) return node
     }
 
     return null

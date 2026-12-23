@@ -70,8 +70,10 @@ export class DOMParser implements IDOMParser {
   }
 }
 
-/** Bound token-like markup work before parse5 allocates its intermediate tree. */
+/** Bound token-like markup work before parse5 constructs DOM nodes. */
 function enforceMarkupStartLimit(html: string, limit: number): void {
+  if (html.length <= limit) return
+
   let count = 0
   let searchFrom = 0
 
